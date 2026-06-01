@@ -34,11 +34,7 @@ from torch import nn
 from transformers import Qwen2Config
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import (
-    CacheConfig,
-    VllmConfig,
-    get_current_vllm_config_or_none,
-)
+from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import (
@@ -62,7 +58,6 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import is_interleaved, set_default_rope_theta
 from vllm.v1.attention.backend import AttentionType
@@ -83,24 +78,6 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
-
-
-def _should_use_tpu_mlp_activation_barrier() -> bool:
-    if not current_platform.is_tpu():
-        return False
-    vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is None:
-        return False
-    pcp_size = getattr(vllm_config.parallel_config,
-                       "prefill_context_parallel_size", 1)
-    return pcp_size > 1
-
-
-def _tpu_mlp_activation_barrier(x: torch.Tensor) -> torch.Tensor:
-    import jax
-    from torchax.interop import jax_view, torch_view
-
-    return torch_view(jax.lax.optimization_barrier(jax_view(x)))
 
 
 class Qwen2MLP(nn.Module):
@@ -132,14 +109,10 @@ class Qwen2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
-        self.use_tpu_mlp_activation_barrier = (
-            _should_use_tpu_mlp_activation_barrier())
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        if self.use_tpu_mlp_activation_barrier:
-            x = _tpu_mlp_activation_barrier(x)
         x, _ = self.down_proj(x)
         return x
 

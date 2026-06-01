@@ -62,10 +62,6 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.sequence import IntermediateTensors
 
 from .interfaces import SupportsLoRA, SupportsPP
-from .qwen2 import (
-    _should_use_tpu_mlp_activation_barrier,
-    _tpu_mlp_activation_barrier,
-)
 from .utils import (
     AutoWeightsLoader,
     extract_layer_index,
@@ -114,14 +110,10 @@ class Qwen2MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
-        self.use_tpu_mlp_activation_barrier = (
-            _should_use_tpu_mlp_activation_barrier())
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
         out = self.act_fn(gate_up)
-        if self.use_tpu_mlp_activation_barrier:
-            out = _tpu_mlp_activation_barrier(out)
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
