@@ -3,6 +3,7 @@
 import hashlib
 import importlib
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,6 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     is_kv_cache_spec_uniform,
     make_block_hash_with_group_id,
+    resolve_kv_cache_block_sizes,
     tensor_data,
 )
 from vllm.v1.kv_cache_interface import (
@@ -180,6 +182,134 @@ def new_mamba_spec(
         mamba_cache_mode=mamba_cache_mode,
         num_speculative_blocks=num_speculative_blocks,
     )
+
+
+def make_qwen35_hybrid_kv_cache_config(
+    *,
+    mamba_block_size: int = 4096,
+    attention_block_size: int = 256,
+) -> KVCacheConfig:
+    return KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["linear_attention_0"],
+                new_mamba_spec(
+                    block_size=mamba_block_size,
+                    num_speculative_blocks=0,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["linear_attention_1"],
+                new_mamba_spec(
+                    block_size=mamba_block_size,
+                    num_speculative_blocks=0,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["linear_attention_2"],
+                new_mamba_spec(
+                    block_size=mamba_block_size,
+                    num_speculative_blocks=0,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["self_attn"],
+                new_kv_cache_spec(block_size=attention_block_size),
+            ),
+        ],
+    )
+
+
+def make_block_size_vllm_config(
+    block_size: int,
+    *,
+    pcp_world_size: int = 1,
+    dcp_world_size: int = 1,
+    enable_prefix_caching: bool = False,
+    hash_block_size: int | None = None,
+):
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=block_size,
+            enable_prefix_caching=enable_prefix_caching,
+            hash_block_size=hash_block_size,
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp_world_size,
+            prefill_context_parallel_size=pcp_world_size,
+        ),
+        kv_transfer_config=None,
+    )
+
+
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_resolve_hybrid_pcp_uses_effective_block_sizes(enable_prefix_caching):
+    kv_cache_config = make_qwen35_hybrid_kv_cache_config()
+    vllm_config = make_block_size_vllm_config(
+        256,
+        pcp_world_size=8,
+        enable_prefix_caching=enable_prefix_caching,
+    )
+
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+
+    assert scheduler_block_size == 4096
+    assert hash_block_size == 2048
+
+
+def test_resolve_hybrid_pcp_rejects_mixed_attention_block_sizes():
+    kv_cache_config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["mamba"],
+                new_mamba_spec(block_size=4096, num_speculative_blocks=0),
+            ),
+            KVCacheGroupSpec(
+                ["full_attn_0"],
+                new_kv_cache_spec(block_size=256),
+            ),
+            KVCacheGroupSpec(
+                ["full_attn_1"],
+                new_kv_cache_spec(block_size=128),
+            ),
+        ],
+    )
+    vllm_config = make_block_size_vllm_config(256, pcp_world_size=8)
+
+    with pytest.raises(
+        ValueError,
+        match="Attention KV cache groups with different block sizes",
+    ):
+        resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+
+
+def test_resolve_hybrid_pcp_rejects_invalid_hash_block_size():
+    kv_cache_config = make_qwen35_hybrid_kv_cache_config(
+        mamba_block_size=4096,
+        attention_block_size=256,
+    )
+    vllm_config = make_block_size_vllm_config(
+        256,
+        pcp_world_size=8,
+        enable_prefix_caching=True,
+        hash_block_size=1024,
+    )
+
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    assert scheduler_block_size == 4096
+    assert hash_block_size == 1024
+
+    vllm_config.cache_config.hash_block_size = 3072
+    with pytest.raises(ValueError, match="Invalid hash_block_size=3072"):
+        resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

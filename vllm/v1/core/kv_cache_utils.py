@@ -577,14 +577,13 @@ def resolve_kv_cache_block_sizes(
     - ``scheduler_block_size`` is the token-alignment invariant used by the
       scheduler (e.g. for ``num_computed_tokens`` rounding). Single group:
       ``cache_config.block_size * dcp * pcp``. Multiple groups: LCM of every
-      group's block size — context parallelism is not supported here.
+      group's effective block size. With context parallelism, attention-like
+      groups use ``block_size * dcp * pcp`` while Mamba groups keep their raw
+      ``block_size`` because their state is replicated across PCP ranks.
     - ``hash_block_size`` is the granularity at which ``Request.block_hashes``
       is computed. Single group: equals scheduler block size. Multiple groups:
       ``cache_config.hash_block_size`` override if set, else the GCD of group
-      block sizes; every group's block size must be divisible by it. Returns
-      the scheduler block size (i.e. disables finer hashing) if block hashing
-      is inactive or a mamba group's block size diverges from the cache
-      block size (mamba_cache_mode != "align").
+      block sizes; every effective group block size must be divisible by it.
     """
     cache_config = vllm_config.cache_config
     dcp = vllm_config.parallel_config.decode_context_parallel_size
@@ -596,44 +595,59 @@ def resolve_kv_cache_block_sizes(
         return bs, bs
 
     group_block_sizes = [g.kv_cache_spec.block_size for g in groups]
-    has_uniform_group_block_size = len(set(group_block_sizes)) == 1
-    if (dcp != 1 or pcp != 1) and not has_uniform_group_block_size:
-        raise ValueError(
-            "Hybrid KV cache groups with multiple block sizes do not "
-            "support context parallelism (dcp_world_size/pcp_world_size > 1). "
-            f"Got group block sizes={group_block_sizes}."
-        )
+    if dcp != 1 or pcp != 1:
+        attn_block_sizes = {
+            g.kv_cache_spec.block_size
+            for g in groups
+            if not isinstance(g.kv_cache_spec, MambaSpec)
+        }
+        if len(attn_block_sizes) > 1:
+            raise ValueError(
+                "Attention KV cache groups with different block sizes do not "
+                "support context parallelism "
+                "(dcp_world_size/pcp_world_size > 1). "
+                f"Got attention block sizes={sorted(attn_block_sizes)}."
+            )
+        effective_block_sizes = [
+            get_effective_kv_cache_block_size(g.kv_cache_spec, dcp, pcp)
+            for g in groups
+        ]
+    else:
+        effective_block_sizes = group_block_sizes
 
-    scheduler_block_size = math.lcm(*group_block_sizes)
+    scheduler_block_size = math.lcm(*effective_block_sizes)
+
+    default_hash_block_size = math.gcd(*effective_block_sizes)
 
     # Block hashes are only consumed by prefix caching and KV connectors
-    # (P/D, offloading); when neither is active, keep hash_block_size equal
-    # to the scheduler block size.
+    # (P/D, offloading); when neither is active, the value is not consumed, but
+    # it must still divide every effective group size for coordinator setup.
     connector_enabled = vllm_config.kv_transfer_config is not None
     if not (cache_config.enable_prefix_caching or connector_enabled):
-        return scheduler_block_size, scheduler_block_size
-
-    # Mamba groups with block_size != cache_config.block_size
-    # (mamba_cache_mode != "align") break divisibility; back off to the
-    # scheduler block size.
-    if any(
-        isinstance(g.kv_cache_spec, MambaSpec)
-        and g.kv_cache_spec.block_size != cache_config.block_size
-        for g in groups
-    ):
-        return scheduler_block_size, scheduler_block_size
+        return scheduler_block_size, default_hash_block_size
 
     requested = cache_config.hash_block_size
     hash_block_size = (
-        requested if requested is not None else math.gcd(*group_block_sizes)
+        requested if requested is not None else default_hash_block_size
     )
-    if any(bs % hash_block_size != 0 for bs in group_block_sizes):
+    if any(bs % hash_block_size != 0 for bs in effective_block_sizes):
         raise ValueError(
-            f"Invalid hash_block_size={hash_block_size}; all KV cache group "
-            f"block sizes must be divisible by hash_block_size. "
-            f"Got group block sizes={group_block_sizes}."
+            f"Invalid hash_block_size={hash_block_size}; all effective KV cache "
+            f"group block sizes must be divisible by hash_block_size. "
+            f"Got effective block sizes={effective_block_sizes}."
         )
+
     return scheduler_block_size, hash_block_size
+
+
+def get_effective_kv_cache_block_size(
+    kv_cache_spec: KVCacheSpec,
+    dcp_world_size: int,
+    pcp_world_size: int,
+) -> int:
+    if isinstance(kv_cache_spec, MambaSpec):
+        return kv_cache_spec.block_size
+    return kv_cache_spec.block_size * dcp_world_size * pcp_world_size
 
 
 def get_request_block_hasher(

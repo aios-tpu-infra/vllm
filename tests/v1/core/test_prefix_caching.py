@@ -2667,6 +2667,64 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
     )
 
 
+def test_hybrid_prefix_cache_pcp_uses_effective_block_sizes():
+    hash_block_size = 8
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["linear_attention"],
+                MambaSpec(
+                    block_size=16,
+                    shapes=(1, 1),
+                    dtypes=(torch.float32,),
+                    num_speculative_blocks=0,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["full_attention"],
+                FullAttentionSpec(
+                    block_size=2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    manager = KVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        pcp_world_size=4,
+    )
+
+    coordinator = manager.coordinator
+    assert coordinator.lcm_block_size == 16
+    assert [m.block_size for m in coordinator.single_type_managers] == [16, 8]
+
+    token_ids = list(range(33))
+    req1 = make_request("0", token_ids, hash_block_size, sha256)
+    computed_blocks, num_computed_tokens = manager.get_computed_blocks(req1)
+    assert num_computed_tokens == 0
+    blocks = manager.allocate_slots(
+        req1,
+        num_new_tokens=len(token_ids),
+        num_new_computed_tokens=num_computed_tokens,
+        new_computed_blocks=computed_blocks,
+    )
+    assert blocks is not None
+
+    req2 = make_request("1", token_ids, hash_block_size, sha256)
+    computed_blocks, num_computed_tokens = manager.get_computed_blocks(req2)
+
+    assert num_computed_tokens == 32
+    assert len(computed_blocks.blocks[0]) == 2
+    assert len(computed_blocks.blocks[1]) == 4
+
+
 def test_block_lookup_cache_single_block_per_key():
     cache = BlockHashToBlockMap()
     key0 = BlockHashWithGroupId(b"hash0")
