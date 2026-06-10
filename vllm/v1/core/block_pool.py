@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -269,6 +270,21 @@ class BlockPool:
             )
             blk.block_hash = block_hash_with_group_id
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
+            if os.getenv("TPUMISC_PREFIX_CACHE_TRACE", "0") == "1":
+                block_index = num_cached_blocks + i
+                token_start = block_index * block_size
+                token_end = token_start + block_size
+                logger.info(
+                    "PREFIX_CACHE_SAVE req_id=%s group=%d block_index=%d "
+                    "block_id=%d token_range=[%d,%d) block_hash=%r",
+                    request.request_id,
+                    kv_cache_group_id,
+                    block_index,
+                    blk.block_id,
+                    token_start,
+                    token_end,
+                    block_hash_with_group_id,
+                )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -373,6 +389,14 @@ class BlockPool:
             # block not found in cached_block_hash_to_block,
             # eviction is not needed
             return False
+
+        if os.getenv("TPUMISC_PREFIX_CACHE_TRACE", "0") == "1":
+            logger.info(
+                "PREFIX_CACHE_EVICT block_id=%d block_hash=%r ref_cnt=%d",
+                block.block_id,
+                block_hash,
+                block.ref_cnt,
+            )
 
         block.reset_hash()
 
