@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -229,6 +230,29 @@ class KVCacheManager:
                 num_tokens=request.num_tokens,
                 num_hits=num_new_computed_tokens,
                 preempted=request.num_preemptions > 0,
+            )
+
+        if os.getenv("TPUMISC_PREFIX_CACHE_TRACE", "0") == "1":
+            block_ids_by_group = tuple(
+                [blk.block_id for blk in group] for group in computed_blocks
+            )
+            event = (
+                "PREFIX_CACHE_HIT"
+                if num_new_computed_tokens > 0
+                else "PREFIX_CACHE_MISS"
+            )
+            logger.info(
+                "%s req_id=%s prompt_tokens=%d hit_tokens=%d hit_blocks=%s "
+                "max_cache_hit_length=%d skip_reading_prefix_cache=%s "
+                "preemptions=%d",
+                event,
+                request.request_id,
+                request.num_tokens,
+                num_new_computed_tokens,
+                block_ids_by_group,
+                max_cache_hit_length,
+                request.skip_reading_prefix_cache,
+                request.num_preemptions,
             )
 
         return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
